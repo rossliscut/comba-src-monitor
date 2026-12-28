@@ -19,7 +19,6 @@
 | `DEPLOY_SOP.md` | 现场实车部署、验收三步法、常见排查与回滚 SOP |
 | `README_SRC_NATIVE.md` | SRC 原生方案技术细节与验收说明 |
 
-> 注：仓库中残留的 `config.example.json` 和 `assets/55111.wav` 为早期外部 TCP 监控方案的历史文件，当前 `periodRun` 方案不使用。
 
 ---
 
