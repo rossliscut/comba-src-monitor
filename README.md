@@ -1,217 +1,86 @@
 # comba-src-monitor
 
-面向仙工智能（Seer Robotics）SRC1000 控制器的现场监控服务。程序为**单个 Python 文件**，运行时只依赖 Python 3.6+ 标准库，无需安装第三方包。把 `comba_src_monitor.py` 上传到控制器后即可运行。
+京信项目仙工智能（Seer Robotics）SRC1000 / Robokit 3.4.x 车端单线程非阻塞周期脚本方案。通过 `robot.model` 的 `periodRun` 设备（每 20ms 驱动一次）在车端运行单个脚本 `Userpy/comba_monitor.py`，同时实现三项现场需求：
 
-主要能力：
+1. **Ping 断网语音报警**：使用非阻塞 `subprocess.Popen` + `poll()` 周期 Ping 网关/交换机（测试期可配为现场测试机 IP）。连续失败达到阈值后触发用户报警 `Warning 55901`（配合 `useErrorCode=true` 自动循环播报中泰双语 `55901.wav`）；Ping 恢复后自动消警停音。只判断网络通断，不受调度程序重启或升级影响。
+2. **急停 PGV 读码提示音**：物理急停期间循环播报 `emc_triggered.wav`（由车端原 `54004.wav` 改名而来，避免系统 Warning 54004 抢占 `r.setSound()` 音频通道）；推车读到新二维码时立即插播一次 `qr_read_success.wav`（4.0s），播完切回 `emc_triggered.wav`；松开急停后停音且不干扰正常导航音。若同时处于断网状态，插播期间会临时消掉 `55901` 避免抢音，播完自动恢复。
+3. **定位丢失推到二维码自动重定位**：物理急停下 PGV 读到新二维码时，在播报提示音的同时自动调用车端本地非阻塞服务 `r.callService("NetProtocol", "reloc", json_str)` 完成二维码重定位，无需走网络，也无需在 Roboshop 手动点击确认定位。脚本在拍下急停（上升沿）时解析当前 `.smap`，每次触发重定位前还会校验当前地图名（`r.robotInfo()["map_name"]`）与 `.smap` 修改时间，急停期间切图或改图均会即时重读；仅匹配二维码/激光屏蔽区域（`TagArea`、`AreaShielded` 等），多区域时优先按 `tagPosList` 中当前 `tag_value` 匹配对应区域中心；若当前地图无二维码区域，则记录告警日志并跳过重定位。
 
-1. **网络中断停车**：按周期 ping 业务服务器。连续失败达到阈值后，调用配置 API `4800` 置位固定 Error `52900`，SRC 停车并播放模型文件中为 `52900` 配置的音频。网络连续恢复后，默认调用 `4801` 清除该 Error。
-2. **急停读码播报**：仅在物理急停 `emergency == True` 时轮询 PGV（`1017`）。首次读到有效二维码时播放一次提示音（`loop: false`）；停在同一码上不重复播放；离开后再回到同一码，或切换到新码，再播放一次。
+---
 
-## 仓库内容
+## 仓库结构
 
 | 路径 | 说明 |
 | --- | --- |
-| `comba_src_monitor.py` | 唯一需要上传到 SRC1000 的运行文件 |
-| `config.example.json` | 可选配置示例。不提供配置文件时使用内置默认值 |
-| `assets/qr_read_success.wav` | 「读码成功」提示音，16 kHz / 单声道 / 16-bit PCM |
-| `scripts/generate_audio.py` | 在开发机上重新生成中文提示音（可用 edge-tts + ffmpeg） |
-| `tests/` | 本地 Mock Robokit TCP 服务与单元测试 |
+| `comba_monitor.py` | 唯一需要部署到车端的 SRC `periodRun` 周期脚本（推送至 `Userpy/comba_monitor.py`） |
+| `assets/55901.wav` | 中泰双语断网报警音频（16 kHz / 单声道 / 16-bit PCM WAV） |
+| `assets/qr_read_success.wav` | 中泰双语读码成功提示音（16 kHz / 单声道 / 16-bit PCM WAV） |
+| `tests/test_comba_monitor.py` | 本地单元测试（Mock Robokit 模块与地图解析/重定位场景） |
+| `DEPLOY_SOP.md` | 现场实车部署、验收三步法、常见排查与回滚 SOP |
+| `README_SRC_NATIVE.md` | SRC 原生方案技术细节与验收说明 |
 
-控制器上**不需要** `src/` 目录、第三方库或启动脚本。
+> 注：仓库中残留的 `config.example.json` 和 `assets/55111.wav` 为早期外部 TCP 监控方案的历史文件，当前 `periodRun` 方案不使用。
 
-## 协议摘要
+---
 
-所有 Robokit TCP 帧均为 16 字节大端头部，后接 `length` 字节数据区：
+## 快速部署
 
-| 字段 | 长度 | 说明 |
+完整现场操作步骤见 [DEPLOY_SOP.md](DEPLOY_SOP.md)，核心步骤如下：
+
+1. **修改配置**：打开 `comba_monitor.py`，将顶部 `CONFIG["ping_target_ip"]` 改为现场稳定网关/交换机 IP。
+2. **部署音频**：在 Roboshop 音频管理中，将车端原有 `54004.wav` 改名为 `emc_triggered.wav`（确认原目录不再保留 `54004.wav`），上传 `assets/55901.wav` 与 `assets/qr_read_success.wav`，并保持 `useErrorCode=true`。
+3. **上传脚本**：将 `comba_monitor.py` 上传至车端 `module/Userpy/comba_monitor.py`。
+4. **启用 `periodRun`**：在 `robot.model` 中启用 `periodRun` 设备，将 `basic.scriptName` 设为 `Userpy/comba_monitor.py`，保存并推送模型。
+
+查看 Robokit 最新日志中出现 `[comba_monitor] init: ...` 与 `[comba_monitor] periodRun started` 即表示加载成功。
+
+---
+
+## 脚本配置（`CONFIG`）
+
+`periodRun` 脚本无外部命令行入参，直接编辑 `comba_monitor.py` 顶部 `CONFIG` 字典后推送生效：
+
+| 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| sync | 1 | 固定 `0x5A` |
-| version | 1 | 固定 `0x01` |
-| number | 2 | 序号，响应与请求相同 |
-| length | 4 | 数据区字节数 |
-| type | 2 | API 编号；响应编号 = 请求编号 + 10000 |
-| reserved | 6 | 全 0 |
+| `enable_ping_monitor` | `True` | 是否启用 Ping 断网检测 |
+| `ping_target_ip` | `"192.168.119.105"` | Ping 目标 IP（上线时改为现场网关或交换机 IP） |
+| `ping_interval_sec` | `2.0` | 两次 Ping 之间的间隔（秒） |
+| `ping_timeout_sec` | `1` | 单次 `ping -W` 超时（整数秒，`>= 1`） |
+| `ping_fail_threshold` | `3` | 连续失败达到该次数后报断网 Warning |
+| `ping_recover_threshold` | `1` | 连续成功达到该次数后自动消警 |
+| `net_warning_code` | `55901` | 断网用户报警码（官方范围 `55900~55999`，对应 `55901.wav`） |
+| `net_warning_msg` | `"Network ping timeout"` | 报警描述文本 |
+| `enable_emc_qr_prompt` | `True` | 是否启用急停 PGV 读码播报 |
+| `sound_name` | `"qr_read_success"` | 读码成功插播音频名（不含 `.wav`） |
+| `idle_sound_name` | `"emc_triggered"` | 急停常规循环音频名（原 `54004.wav` 改名；留空 `""` 则静音） |
+| `play_hold_sec` | `4.0` | 单次读码播报保持时长（秒） |
+| `pgv_device_address` | `-1` | 监控的 PGV `device_address`，`-1` 表示任意 PGV |
+| `require_physical_emc` | `True` | `True` 仅物理急停 `emc`；`False` 包含 `driverEmc`/`softEMC` |
+| `leave_debounce_sec` | `0.5` | 离开二维码防抖时长（秒） |
+| `min_play_interval_sec` | `1.0` | 两次读码播报最短冷却（秒） |
+| `enable_qr_reloc` | `True` | 是否在急停读到新码时自动调 `NetProtocol/reloc` 重定位 |
+| `smap_dir` | `"/usr/local/etc/.SeerRobotics/rbk/resources/maps"` | 车端 `.smap` 地图目录 |
+| `reloc_map_name` | `""` | 留空自动读取当前地图名；也可手动指定（不含 `.smap`） |
+| `reloc_center_x` / `reloc_center_y` | `None` / `None` | 手动兜底坐标；为 `None` 时自动从当前 `.smap` 二维码区域解析 |
+| `reloc_length` | `1.0` | 重定位搜索区域边长（m） |
+| `reloc_initial_angle` | `0.0` | 重定位初始角（rad） |
+| `reloc_angle_scatter` | `3.14159` | 重定位角度搜索范围（rad） |
+| `reloc_only_when_low_confidence` | `False` | `False` 急停读到新码即触发；`True` 仅置信度低于阈值时触发 |
+| `reloc_confidence_threshold` | `0.5` | 低置信度判断阈值（仅上一项为 `True` 时生效） |
 
-| 端口 | API | 编号 | 作用 |
-| --- | --- | --- | --- |
-| 19204 状态 | `robot_status_emergency_req` | 1012 / 11012 | 查询急停。关注 `emergency`（物理急停）、`driver_emc`、`soft_emc`、`electric` |
-| 19204 状态 | `robot_status_pgv_req` | 1017 / 11017 | 查询 PGV。`pgvs[]` 含 `device_address`、`is_DMT_detected`、`tag_value` 等 |
-| 19207 配置 | `robot_config_seterror_req` | 4800 / 14800 | JSON `{"msg":"<英文 ASCII>"}`，置位 Error `52900` 并停车 |
-| 19207 配置 | `robot_config_clearerror_req` | 4801 / 14801 | 清除 Error `52900` |
-| 19207 配置 | `robot_config_setwarning_req` | 4802 / 14802 | 置位 Warning `54900`（可选告警级别） |
-| 19207 配置 | `robot_config_clearwarning_req` | 4803 / 14803 | 清除 Warning `54900` |
-| 19210 其他 | `robot_other_play_audio_req` | 6000 / 16000 | JSON `{"name":"<不含 .wav>","loop":false}` |
-| 19210 其他 | `robot_other_stop_audio_req` | 6012 / 16012 | 停止播放 |
-| 19210 其他 | `robot_other_upload_audio_req` | 6030 / 16030 | 数据区 = WAV 原始字节 + 20 字节音频名（不含后缀，右侧 NUL 填充） |
+---
 
-音频名最长 20 字节，允许字符：`a-zA-Z0-9_-()[]<>` 以及空格。
+## 技术原理要点
 
-## 在 SRC1000 上部署
+- **音频优先级**：Robokit（`libMoveFactory.so`）的音频优先级为 `Fatal/Error (50xxx/52xxx~53xxx) > Warning (54xxx~55xxx) > r.setSound() > 导航音`。将 `54004.wav` 改名为 `emc_triggered.wav` 后，急停期间由脚本统一调度 `r.setSound()`，既保留急停循环提示音，又能在读码瞬间无冲突插播 `qr_read_success.wav`。
+- **本地非阻塞重定位**：脚本通过 `r.callService("NetProtocol", "reloc", json_str)` 触发重定位（JSON 字段为 `x`、`y`、`angle`、`length`、`angle_scatter`，角度单位为弧度；不传 `isAuto`/`home`，不调用 `MCLoc/relocService`）。只要目标坐标落在地图的 `TagArea` / 激光屏蔽区域内，车端定位模块会自动切入二维码定位模式并完成重定位。
 
-1. 将下面两个文件拷到控制器同一目录，例如 `/home/src/comba/`：
-   - `comba_src_monitor.py`
-   - `assets/qr_read_success.wav`（仅首次上传音频时需要）
-2. SSH 登录控制器，确认 Python 版本：
+---
 
-```bash
-python3 --version
-```
+## 本地单元测试
 
-3. 上传提示音到 SRC（音频名不要带 `.wav`）：
-
-```bash
-python3 comba_src_monitor.py upload-audio --file qr_read_success.wav --name qr_read_success
-```
-
-4. 试听：
-
-```bash
-python3 comba_src_monitor.py test-audio --name qr_read_success
-```
-
-5. 按现场修改服务器 IP 后做一次检查：
+在仓库根目录执行：
 
 ```bash
-python3 comba_src_monitor.py check --server-ip 192.168.1.100
+python -m unittest discover -s tests -v
 ```
-
-6. 前台运行：
-
-```bash
-python3 comba_src_monitor.py run --server-ip 192.168.1.100
-```
-
-程序默认连接本机 SRC：`127.0.0.1:19204/19207/19210`。业务服务器 IP 必须改成现场地址，可用 `--server-ip`，也可写进 JSON 配置。
-
-使用可选配置文件：
-
-```bash
-python3 comba_src_monitor.py run --config config.json
-```
-
-命令行参数会覆盖配置文件和内置默认值。`Ctrl+C` 或 `SIGTERM` 会结束两个监控循环并关闭 TCP 连接。
-
-日志默认同时输出到控制台和当前目录的 `comba_src_monitor.log`（滚动文件）。
-
-## 命令说明
-
-```text
-python3 comba_src_monitor.py run [--config config.json] [--server-ip IP] [--src-host IP]
-python3 comba_src_monitor.py upload-audio --file qr_read_success.wav [--name qr_read_success]
-python3 comba_src_monitor.py test-audio [--name qr_read_success]
-python3 comba_src_monitor.py check [--server-ip IP]
-```
-
-常用覆盖参数：`--src-host`、`--server-ip`、`--status-port`、`--config-port`、`--other-port`、`--log-file`、`--log-level`。
-
-## 配置字段
-
-未提供 `--config` 时使用内置默认值。示例见 `config.example.json`。
-
-| 字段 | 默认值 | 说明 |
-| --- | --- | --- |
-| `src_host` | `127.0.0.1` | SRC Robokit 地址。程序跑在控制器上时保持本机即可 |
-| `status_port` / `config_port` / `other_port` | `19204` / `19207` / `19210` | Robokit 端口 |
-| `socket_timeout_sec` | `3.0` | TCP 超时（秒） |
-| `log_file` | `comba_src_monitor.log` | 滚动日志路径；空字符串表示只打控制台 |
-| `log_level` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
-| `log_max_bytes` / `log_backup_count` | `1048576` / `5` | 日志滚动大小与保留个数 |
-| `network.enabled` | `true` | 是否启用网络监控 |
-| `network.server_ip` | `192.168.1.100` | 被 ping 的业务服务器，必须按现场修改 |
-| `network.ping_interval_sec` | `1.0` | ping 周期 |
-| `network.ping_timeout_sec` | `1.0` | 单次 ping 超时 |
-| `network.fail_threshold` | `5` | 连续失败多少次后报警 |
-| `network.recover_threshold` | `3` | 连续成功多少次后视为恢复 |
-| `network.alarm_level` | `error` | `error` 走 `4800`/`4801`（Error `52900`，停车）；`warning` 走 `4802`/`4803`（Warning `54900`） |
-| `network.error_msg` | `Network disconnected` | 必须是英文 ASCII 可打印字符串 |
-| `network.auto_clear` | `true` | 恢复后是否自动清除报警 |
-| `qr.enabled` | `true` | 是否启用急停读码播报 |
-| `qr.qr_poll_interval_sec` | `0.25` | 急停状态下的 PGV 轮询周期 |
-| `qr.device_addresses` | `[]` | 只关注这些 PGV `device_address`；空列表表示全部 |
-| `qr.qr_audio_name` | `qr_read_success` | 播放名，不含 `.wav` |
-| `qr.leave_debounce_polls` | `3` | 连续多少次未读到码才判定离开，避免抖动重复播报 |
-| `qr.play_cooldown_sec` | `1.0` | 两次播报的最小间隔 |
-
-校验规则包括：`error_msg` 仅允许 ASCII；音频名不含 `.wav`、字符集合法且不超过 20 字节；周期和阈值必须为正数。
-
-## 行为说明
-
-### 网络监控
-
-- 每个周期 ping 一次 `network.server_ip`。
-- 连续失败达到 `fail_threshold` 后调用 `4800`（或 warning 模式下的 `4802`）。
-- 断网期间不会反复刷同一条报警。
-- 若当时 SRC TCP 调用失败，后续周期会重试，直到置位成功。
-- 连续成功达到 `recover_threshold` 且 `auto_clear=true` 时调用 `4801`（或 `4803`）。
-- `auto_clear=false` 时恢复网络也不会自动清除，需要人工处理或改回自动清除。
-
-Error `52900` 会让 SRC 停车。请确认现场允许该停车策略。
-
-### 急停读码
-
-- 仅当 `1012` 返回 `emergency == true`（物理急停按下）时工作。软急停 `soft_emc` 单独为真时不播报。
-- 有效码判定：存在 `is_DMT_detected` 时以其为准；若该字段缺失，则要求 `tag_value` 非空。
-- 进入有效码、从无码到有码、或切换到不同码时播放一次。
-- 停在同一码上不重复播放。
-- 离开判定需要连续 `leave_debounce_polls` 次未读到码。
-- 松开物理急停后暂停播报；再次按下急停后，重新读到码会再播一次。
-
-## 在模型文件中绑定 Error 52900 音频
-
-`4800` 只会置位固定 Error `52900`。SRC 是否出声、播放哪一段，取决于机器人模型文件中该错误码的音频配置：
-
-1. 用 Roboshop 打开当前机器人模型。
-2. 找到 Error / 报警音频配置，定位错误码 `52900`。
-3. 将 `52900` 绑定到已上传的音频，或绑定到现场希望在断网停车时播放的提示音。
-4. 保存并下发模型，重启或重新加载模型后生效。
-5. 可用下面的方法验证：临时把 `fail_threshold` 设为较小值，断开业务网，确认车辆停车且扬声器播放 `52900` 对应音频；恢复网络后确认 Error 被清除。
-
-读码提示音走 `6000` 直接播放，不依赖 `52900` 绑定。`52900` 绑定只影响网络中断停车时的 SRC 报警音。
-
-## 生成提示音
-
-开发机需要能访问 edge-tts，并安装 `ffmpeg`：
-
-```bash
-pip3 install edge-tts
-python3 scripts/generate_audio.py --text "读码成功" --output assets/qr_read_success.wav
-python3 scripts/generate_audio.py --verify-only --output assets/qr_read_success.wav
-```
-
-生成结果必须是 16 kHz、单声道、16-bit PCM WAV，再通过 `upload-audio` 上传。
-
-## 现场检查与排错
-
-建议按下面顺序检查：
-
-1. `python3 comba_src_monitor.py check --server-ip <服务器IP>`
-   - 三个端口都应显示 `open`
-   - `1012` / `1017` 应打印实时 JSON
-   - ping 应为 `ok`
-2. 物理急停未按下时，即使 PGV 读到码也不应播报。
-3. 按下物理急停，把车推到二维码上，应听到一次「读码成功」；停住不动不应反复播放。
-4. 离开二维码后再回去，应再播放一次。
-5. 断开业务网，等待连续失败达到阈值，确认 `52900` 置位且车辆停止。
-6. 恢复网络，确认自动清除（`auto_clear=true`）。
-
-常见问题：
-
-| 现象 | 处理 |
-| --- | --- |
-| 端口 closed | 确认程序跑在 SRC 本机，或 `--src-host` 指向控制器 IP；确认 Robokit 服务已启动 |
-| `1012`/`1017` 失败 | 查看控制器 Robokit 日志；避免其他工具长期占用 19207/19210（这两类端口通常只允许 1 路连接） |
-| ping 失败但网络实际正常 | 确认控制器能 ping 通服务器；部分系统禁 ping 时需放行 ICMP |
-| 上传音频失败 | 确认 WAV 为 PCM；名称不含 `.wav`、不超过 20 字节、不含中文 |
-| 读码不播报 | 确认已 `upload-audio` 且 `--name` 与 `qr_audio_name` 一致；确认物理急停已按下 |
-| 断网不停车 | 确认 `network.server_ip` 正确；查看日志是否已调用 `4800`；确认 SRC 接受第三方 Error `52900` |
-| 配置报错 | `error_msg` 不能含中文；阈值和周期必须大于 0 |
-
-## 开发与测试
-
-在开发机仓库根目录执行：
-
-```bash
-python3 -m unittest discover -s tests -v
-```
-
-测试会在本机临时端口启动 Mock Robokit TCP 服务，覆盖帧格式、半包读取、断网置位/恢复清除、warning 模式、`auto_clear=false`、SRC 重连、急停读码上升沿/去抖/冷却/同码不重复/设备过滤/非急停忽略、`6030` 上传编码和配置校验。
